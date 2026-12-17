@@ -1,15 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { createClient } from '@supabase/supabase-js'
+import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 
+let cached: SupabaseClient | null = null
 function getSupabase() {
+  if (cached) return cached
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY
-  if (!url || !key) {
-    throw new Error('Supabase env vars missing')
-  }
-  return createClient(url, key, {
+  if (!url || !key) throw new Error('Supabase env vars missing')
+  cached = createClient(url, key, {
     auth: { persistSession: false, autoRefreshToken: false },
   })
+  return cached
 }
 
 function mapBooking(r: Record<string, unknown>) {
@@ -26,6 +27,7 @@ function mapBooking(r: Record<string, unknown>) {
   }
 }
 
+// Manual lookup (by booking ID or phone)
 export async function GET(req: NextRequest) {
   try {
     const q = req.nextUrl.searchParams.get('q')?.trim()
@@ -35,14 +37,12 @@ export async function GET(req: NextRequest) {
 
     const supabase = getSupabase()
 
-    // Try exact booking ID first
     let { data } = await supabase
       .from('bookings')
       .select('*')
       .eq('id', q)
       .maybeSingle()
 
-    // Then try phone
     if (!data) {
       const res = await supabase
         .from('bookings')
@@ -67,6 +67,7 @@ export async function GET(req: NextRequest) {
   }
 }
 
+// Check-in (atomic: 1 update first, fallback select only if needed)
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json().catch(() => ({}))
@@ -76,7 +77,27 @@ export async function POST(req: NextRequest) {
     }
 
     const supabase = getSupabase()
+    const now = new Date().toISOString()
 
+    // Single atomic update — only succeeds if APPROVED and not already checked in
+    const { data: updated, error: updErr } = await supabase
+      .from('bookings')
+      .update({ checked_in: true, checked_in_at: now })
+      .eq('id', bookingId)
+      .eq('status', 'APPROVED')
+      .eq('checked_in', false)
+      .select('*')
+      .maybeSingle()
+
+    if (!updErr && updated) {
+      return NextResponse.json({
+        ok: true,
+        alreadyCheckedIn: false,
+        booking: mapBooking(updated),
+      })
+    }
+
+    // Fallback: find out why (not found / not approved / already checked in)
     const { data: existing, error: fetchErr } = await supabase
       .from('bookings')
       .select('*')
@@ -89,28 +110,24 @@ export async function POST(req: NextRequest) {
 
     if (existing.status !== 'APPROVED') {
       return NextResponse.json(
-        { ok: false, error: 'Booking is not APPROVED' },
+        {
+          ok: false,
+          error: `Booking is ${existing.status} — cannot check in.`,
+          booking: mapBooking(existing),
+        },
         { status: 400 }
       )
     }
 
     if (existing.checked_in) {
-      return NextResponse.json({ ok: true, booking: mapBooking(existing) })
+      return NextResponse.json({
+        ok: true,
+        alreadyCheckedIn: true,
+        booking: mapBooking(existing),
+      })
     }
 
-    const now = new Date().toISOString()
-    const { data: updated, error: updErr } = await supabase
-      .from('bookings')
-      .update({ checked_in: true, checked_in_at: now })
-      .eq('id', bookingId)
-      .select('*')
-      .single()
-
-    if (updErr || !updated) {
-      return NextResponse.json({ ok: false, error: 'Check-in update failed' }, { status: 500 })
-    }
-
-    return NextResponse.json({ ok: true, booking: mapBooking(updated) })
+    return NextResponse.json({ ok: false, error: 'Check-in failed' }, { status: 500 })
   } catch (e) {
     return NextResponse.json(
       { ok: false, error: e instanceof Error ? e.message : 'Server error' },
