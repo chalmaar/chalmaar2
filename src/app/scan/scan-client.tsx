@@ -14,11 +14,23 @@ interface ScanBooking {
   passIssuedAt: string | null
 }
 
+function vibrate(pattern: number | number[]) {
+  try {
+    if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+      navigator.vibrate(pattern)
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export default function ScanClient() {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const scanTimerRef = useRef<number | null>(null)
   const busyRef = useRef(false)
+  const lastTokenRef = useRef('')
+  const lastTokenAtRef = useRef(0)
 
   const [cameraOn, setCameraOn] = useState(false)
   const [cameraError, setCameraError] = useState('')
@@ -34,24 +46,72 @@ export default function ScanClient() {
     setKind(k)
   }
 
-  function extractBookingId(text: string): string {
-    const trimmed = text.trim()
-    const m = trimmed.match(/csn-[a-zA-Z0-9]+/)
-    if (m) return m[0]
-    try {
-      const u = new URL(trimmed)
-      const id = u.searchParams.get('id') || u.searchParams.get('booking')
-      if (id) return id
-    } catch {
-      // not a URL
+  async function processQrToken(token: string) {
+    const t = token.trim()
+    if (!t) return
+    if (busyRef.current) return
+
+    const now = Date.now()
+    if (t === lastTokenRef.current && now - lastTokenAtRef.current < 5000) {
+      return
     }
-    return trimmed
+
+    busyRef.current = true
+    lastTokenRef.current = t
+    lastTokenAtRef.current = now
+    setCheckingIn(true)
+    setBooking(null)
+    show('Checking in…', 'info')
+
+    try {
+      const res = await fetch('/api/scan/verify', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: t }),
+      })
+      const text = await res.text()
+      let j: Record<string, unknown>
+      try {
+        j = JSON.parse(text)
+      } catch {
+        show('Session expired. Reload and login again.', 'err')
+        vibrate([100, 60, 100])
+        return
+      }
+
+      const b = (j.booking as ScanBooking) || null
+      if (b) setBooking(b)
+
+      if (j.ok && !j.alreadyCheckedIn) {
+        show('✅ Checked in successfully.', 'ok')
+        vibrate(80)
+      } else if (j.ok && j.alreadyCheckedIn) {
+        show(
+          `Already checked in${
+            b?.checkedInAt ? ` at ${new Date(b.checkedInAt).toLocaleTimeString()}` : ''
+          }.`,
+          'warn'
+        )
+        vibrate([60, 40, 60])
+      } else {
+        show(String(j.error || 'Check-in failed.'), 'err')
+        vibrate([120, 60, 120])
+      }
+    } catch {
+      show('Network error while checking in.', 'err')
+      vibrate([120, 60, 120])
+    } finally {
+      setCheckingIn(false)
+      busyRef.current = false
+    }
   }
 
-  // Manual lookup (GET) — keeps the Check In button for fallback
   async function lookup(value: string) {
     const q = value.trim()
     if (!q) return
+    if (busyRef.current) return
+    busyRef.current = true
     setLoading(true)
     setBooking(null)
     show('Looking up booking…', 'info')
@@ -94,24 +154,30 @@ export default function ScanClient() {
       show('Network error while looking up booking.', 'err')
     } finally {
       setLoading(false)
+      busyRef.current = false
     }
   }
 
-  // Auto check-in directly after QR scan (single POST round-trip)
-  async function scanAndCheckIn(value: string) {
-    const id = value.trim()
-    if (!id || busyRef.current) return
+  async function handleManualCheckIn() {
+    if (!booking) return
+    if (booking.status !== 'APPROVED') {
+      show('Only APPROVED bookings can be checked in.', 'err')
+      return
+    }
+    if (booking.checkedIn) {
+      show('This pass is already checked in.', 'warn')
+      return
+    }
+    if (busyRef.current) return
+
     busyRef.current = true
     setCheckingIn(true)
-    setBooking(null)
-    show('Checking in…', 'info')
-
     try {
       const res = await fetch('/api/scan/verify', {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ bookingId: id }),
+        body: JSON.stringify({ bookingId: booking.id, manual: true }),
       })
       const text = await res.text()
       let j: Record<string, unknown>
@@ -127,15 +193,13 @@ export default function ScanClient() {
 
       if (j.ok && !j.alreadyCheckedIn) {
         show('✅ Checked in successfully.', 'ok')
+        vibrate(80)
       } else if (j.ok && j.alreadyCheckedIn) {
-        show(
-          `Already checked in${
-            b?.checkedInAt ? ` at ${new Date(b.checkedInAt).toLocaleTimeString()}` : ''
-          }.`,
-          'warn'
-        )
+        show('Already checked in.', 'warn')
+        vibrate([60, 40, 60])
       } else {
         show(String(j.error || 'Check-in failed.'), 'err')
+        vibrate([120, 60, 120])
       }
     } catch {
       show('Network error while checking in.', 'err')
@@ -145,24 +209,15 @@ export default function ScanClient() {
     }
   }
 
-  async function handleCheckIn() {
-    if (!booking) return
-    if (booking.status !== 'APPROVED') {
-      show('Only APPROVED bookings can be checked in.', 'err')
-      return
-    }
-    if (booking.checkedIn) {
-      show('This pass is already checked in.', 'warn')
-      return
-    }
-    await scanAndCheckIn(booking.id)
-  }
-
   async function startCamera() {
     setCameraError('')
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' } },
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 640 },
+          height: { ideal: 640 },
+        },
         audio: false,
       })
       streamRef.current = stream
@@ -177,6 +232,7 @@ export default function ScanClient() {
           detect: (source: HTMLVideoElement) => Promise<{ rawValue: string }[]>
         }
       }
+
       if (AnyWindow.BarcodeDetector && videoRef.current) {
         const detector = new AnyWindow.BarcodeDetector({ formats: ['qr_code'] })
         const tick = async () => {
@@ -185,21 +241,20 @@ export default function ScanClient() {
             try {
               const codes = await detector.detect(videoRef.current)
               if (codes && codes.length > 0 && codes[0].rawValue) {
-                const id = extractBookingId(codes[0].rawValue)
-                stopCamera()
-                setQuery(id)
-                await scanAndCheckIn(id)
-                return
+                void processQrToken(codes[0].rawValue)
               }
             } catch {
               // ignore single-frame errors
             }
           }
-          scanTimerRef.current = window.setTimeout(tick, 150)
+          scanTimerRef.current = window.setTimeout(tick, 100)
         }
         tick()
       } else {
-        show('Live camera detect not supported here. Enter booking ID/phone manually.', 'warn')
+        show(
+          'Live camera detect not supported here. Enter booking ID/phone manually.',
+          'warn'
+        )
       }
     } catch {
       setCameraError('Camera permission denied or unavailable.')
@@ -251,7 +306,6 @@ export default function ScanClient() {
         Scan Pass
       </h1>
 
-      {/* SQUARE CAMERA FRAME */}
       <div
         style={{
           width: '100%',
@@ -298,7 +352,6 @@ export default function ScanClient() {
         )}
       </div>
 
-      {/* Camera toggle */}
       <div style={{ display: 'flex', gap: '10px', marginBottom: '12px' }}>
         {!cameraOn ? (
           <button
@@ -343,7 +396,6 @@ export default function ScanClient() {
         </div>
       )}
 
-      {/* Manual lookup */}
       <div style={{ display: 'flex', gap: '8px', marginBottom: '12px' }}>
         <input
           value={query}
@@ -378,7 +430,6 @@ export default function ScanClient() {
         </button>
       </div>
 
-      {/* Status message */}
       {message && (
         <div
           style={{
@@ -395,7 +446,6 @@ export default function ScanClient() {
         </div>
       )}
 
-      {/* Booking card + Check In */}
       {booking && (
         <div
           style={{
@@ -448,7 +498,7 @@ export default function ScanClient() {
           {booking.status === 'APPROVED' && !booking.checkedIn && (
             <button
               type="button"
-              onClick={handleCheckIn}
+              onClick={handleManualCheckIn}
               disabled={checkingIn}
               style={{
                 width: '100%',
