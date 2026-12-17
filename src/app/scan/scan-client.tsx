@@ -38,7 +38,6 @@ export default function ScanClient() {
     const trimmed = text.trim()
     const m = trimmed.match(/csn-[a-zA-Z0-9]+/)
     if (m) return m[0]
-    // fallback: if URL query ?id=...
     try {
       const u = new URL(trimmed)
       const id = u.searchParams.get('id') || u.searchParams.get('booking')
@@ -57,21 +56,40 @@ export default function ScanClient() {
     show('Looking up booking…', 'info')
 
     try {
-      const res = await fetch(`/api/scan?q=${encodeURIComponent(q)}`)
-      const j = await res.json()
+      // FIXED: /api/scan -> /api/scan/verify
+      const res = await fetch(`/api/scan/verify?q=${encodeURIComponent(q)}`, {
+        credentials: 'include',
+        cache: 'no-store',
+      })
 
-      if (!res.ok || !j.ok || !j.booking) {
-        show(j.error || 'Booking not found.', 'err')
+      const text = await res.text()
+      let j: Record<string, unknown>
+      try {
+        j = JSON.parse(text)
+      } catch {
+        show('Session may have expired. Please reload and login again.', 'err')
         return
       }
 
-      const b: ScanBooking = j.booking
+      if (!res.ok || !j.ok || !j.booking) {
+        show(String(j.error || 'Booking not found.'), 'err')
+        return
+      }
+
+      const b = j.booking as ScanBooking
       setBooking(b)
 
       if (b.status !== 'APPROVED') {
         show(`Booking is ${b.status} — cannot check in.`, 'err')
       } else if (b.checkedIn) {
-        show(`Already checked in${b.checkedInAt ? ` at ${new Date(b.checkedInAt).toLocaleTimeString()}` : ''}.`, 'warn')
+        show(
+          `Already checked in${
+            b.checkedInAt
+              ? ` at ${new Date(b.checkedInAt).toLocaleTimeString()}`
+              : ''
+          }.`,
+          'warn'
+        )
       } else {
         show('Approved booking found — tap Check In.', 'ok')
       }
@@ -95,19 +113,29 @@ export default function ScanClient() {
 
     setCheckingIn(true)
     try {
-      const res = await fetch('/api/scan', {
+      // FIXED: /api/scan -> /api/scan/verify
+      const res = await fetch('/api/scan/verify', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ bookingId: booking.id }),
       })
-      const j = await res.json()
 
-      if (!res.ok || !j.ok) {
-        show(j.error || 'Check-in failed.', 'err')
+      const text = await res.text()
+      let j: Record<string, unknown>
+      try {
+        j = JSON.parse(text)
+      } catch {
+        show('Session may have expired. Please reload and login again.', 'err')
         return
       }
 
-      const updated: ScanBooking = j.booking || {
+      if (!res.ok || !j.ok) {
+        show(String(j.error || 'Check-in failed.'), 'err')
+        return
+      }
+
+      const updated: ScanBooking = (j.booking as ScanBooking) || {
         ...booking,
         checkedIn: true,
         checkedInAt: new Date().toISOString(),
@@ -162,7 +190,10 @@ export default function ScanClient() {
         }
         tick()
       } else {
-        show('Live camera detect is not supported in this browser. Enter booking ID/phone manually or upload QR.', 'warn')
+        show(
+          'Live camera detect is not supported in this browser. Enter booking ID/phone manually.',
+          'warn'
+        )
       }
     } catch {
       setCameraError('Camera permission denied or unavailable.')
@@ -263,7 +294,6 @@ export default function ScanClient() {
           </div>
         )}
 
-        {/* corner guide overlay */}
         {cameraOn && (
           <div
             style={{
@@ -424,7 +454,6 @@ export default function ScanClient() {
             </div>
           </div>
 
-          {/* Check In button — only shown/active when allowed */}
           {booking.status === 'APPROVED' && !booking.checkedIn && (
             <button
               type="button"
