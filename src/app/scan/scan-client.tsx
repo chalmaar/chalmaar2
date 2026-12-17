@@ -18,6 +18,7 @@ export default function ScanClient() {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const scanTimerRef = useRef<number | null>(null)
+  const busyRef = useRef(false)
 
   const [cameraOn, setCameraOn] = useState(false)
   const [cameraError, setCameraError] = useState('')
@@ -33,7 +34,6 @@ export default function ScanClient() {
     setKind(k)
   }
 
-  // Extract booking id from QR text (supports raw id or URL containing id)
   function extractBookingId(text: string): string {
     const trimmed = text.trim()
     const m = trimmed.match(/csn-[a-zA-Z0-9]+/)
@@ -48,6 +48,7 @@ export default function ScanClient() {
     return trimmed
   }
 
+  // Manual lookup (GET) — keeps the Check In button for fallback
   async function lookup(value: string) {
     const q = value.trim()
     if (!q) return
@@ -56,18 +57,16 @@ export default function ScanClient() {
     show('Looking up booking…', 'info')
 
     try {
-      // FIXED: /api/scan -> /api/scan/verify
       const res = await fetch(`/api/scan/verify?q=${encodeURIComponent(q)}`, {
         credentials: 'include',
         cache: 'no-store',
       })
-
       const text = await res.text()
       let j: Record<string, unknown>
       try {
         j = JSON.parse(text)
       } catch {
-        show('Session may have expired. Please reload and login again.', 'err')
+        show('Session expired. Reload and login again.', 'err')
         return
       }
 
@@ -84,9 +83,7 @@ export default function ScanClient() {
       } else if (b.checkedIn) {
         show(
           `Already checked in${
-            b.checkedInAt
-              ? ` at ${new Date(b.checkedInAt).toLocaleTimeString()}`
-              : ''
+            b.checkedInAt ? ` at ${new Date(b.checkedInAt).toLocaleTimeString()}` : ''
           }.`,
           'warn'
         )
@@ -100,6 +97,54 @@ export default function ScanClient() {
     }
   }
 
+  // Auto check-in directly after QR scan (single POST round-trip)
+  async function scanAndCheckIn(value: string) {
+    const id = value.trim()
+    if (!id || busyRef.current) return
+    busyRef.current = true
+    setCheckingIn(true)
+    setBooking(null)
+    show('Checking in…', 'info')
+
+    try {
+      const res = await fetch('/api/scan/verify', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bookingId: id }),
+      })
+      const text = await res.text()
+      let j: Record<string, unknown>
+      try {
+        j = JSON.parse(text)
+      } catch {
+        show('Session expired. Reload and login again.', 'err')
+        return
+      }
+
+      const b = (j.booking as ScanBooking) || null
+      if (b) setBooking(b)
+
+      if (j.ok && !j.alreadyCheckedIn) {
+        show('✅ Checked in successfully.', 'ok')
+      } else if (j.ok && j.alreadyCheckedIn) {
+        show(
+          `Already checked in${
+            b?.checkedInAt ? ` at ${new Date(b.checkedInAt).toLocaleTimeString()}` : ''
+          }.`,
+          'warn'
+        )
+      } else {
+        show(String(j.error || 'Check-in failed.'), 'err')
+      }
+    } catch {
+      show('Network error while checking in.', 'err')
+    } finally {
+      setCheckingIn(false)
+      busyRef.current = false
+    }
+  }
+
   async function handleCheckIn() {
     if (!booking) return
     if (booking.status !== 'APPROVED') {
@@ -110,46 +155,9 @@ export default function ScanClient() {
       show('This pass is already checked in.', 'warn')
       return
     }
-
-    setCheckingIn(true)
-    try {
-      // FIXED: /api/scan -> /api/scan/verify
-      const res = await fetch('/api/scan/verify', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ bookingId: booking.id }),
-      })
-
-      const text = await res.text()
-      let j: Record<string, unknown>
-      try {
-        j = JSON.parse(text)
-      } catch {
-        show('Session may have expired. Please reload and login again.', 'err')
-        return
-      }
-
-      if (!res.ok || !j.ok) {
-        show(String(j.error || 'Check-in failed.'), 'err')
-        return
-      }
-
-      const updated: ScanBooking = (j.booking as ScanBooking) || {
-        ...booking,
-        checkedIn: true,
-        checkedInAt: new Date().toISOString(),
-      }
-      setBooking(updated)
-      show('Checked in successfully.', 'ok')
-    } catch {
-      show('Network error while checking in.', 'err')
-    } finally {
-      setCheckingIn(false)
-    }
+    await scanAndCheckIn(booking.id)
   }
 
-  // Start / stop camera
   async function startCamera() {
     setCameraError('')
     try {
@@ -164,7 +172,6 @@ export default function ScanClient() {
       }
       setCameraOn(true)
 
-      // Use native BarcodeDetector if available
       const AnyWindow = window as unknown as {
         BarcodeDetector?: new (opts: { formats: string[] }) => {
           detect: (source: HTMLVideoElement) => Promise<{ rawValue: string }[]>
@@ -174,26 +181,25 @@ export default function ScanClient() {
         const detector = new AnyWindow.BarcodeDetector({ formats: ['qr_code'] })
         const tick = async () => {
           if (!videoRef.current || !streamRef.current) return
-          try {
-            const codes = await detector.detect(videoRef.current)
-            if (codes && codes.length > 0 && codes[0].rawValue) {
-              const id = extractBookingId(codes[0].rawValue)
-              stopCamera()
-              setQuery(id)
-              await lookup(id)
-              return
+          if (!busyRef.current) {
+            try {
+              const codes = await detector.detect(videoRef.current)
+              if (codes && codes.length > 0 && codes[0].rawValue) {
+                const id = extractBookingId(codes[0].rawValue)
+                stopCamera()
+                setQuery(id)
+                await scanAndCheckIn(id)
+                return
+              }
+            } catch {
+              // ignore single-frame errors
             }
-          } catch {
-            // ignore single-frame detect errors
           }
-          scanTimerRef.current = window.setTimeout(tick, 350)
+          scanTimerRef.current = window.setTimeout(tick, 150)
         }
         tick()
       } else {
-        show(
-          'Live camera detect is not supported in this browser. Enter booking ID/phone manually.',
-          'warn'
-        )
+        show('Live camera detect not supported here. Enter booking ID/phone manually.', 'warn')
       }
     } catch {
       setCameraError('Camera permission denied or unavailable.')
@@ -241,17 +247,11 @@ export default function ScanClient() {
         color: '#FFF6E3',
       }}
     >
-      <h1
-        style={{
-          fontSize: '24px',
-          fontWeight: 800,
-          margin: '0 0 12px',
-        }}
-      >
+      <h1 style={{ fontSize: '24px', fontWeight: 800, margin: '0 0 12px' }}>
         Scan Pass
       </h1>
 
-      {/* ─── SQUARE CAMERA FRAME ─── */}
+      {/* SQUARE CAMERA FRAME */}
       <div
         style={{
           width: '100%',
@@ -280,20 +280,11 @@ export default function ScanClient() {
             display: cameraOn ? 'block' : 'none',
           }}
         />
-
         {!cameraOn && (
-          <div
-            style={{
-              textAlign: 'center',
-              padding: '16px',
-              fontSize: '13px',
-              color: '#9ca3af',
-            }}
-          >
+          <div style={{ textAlign: 'center', padding: '16px', fontSize: '13px', color: '#9ca3af' }}>
             Camera is off
           </div>
         )}
-
         {cameraOn && (
           <div
             style={{
