@@ -1,5 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSupabaseAdmin } from '../../../lib/supabase' // adjust path if your helper is elsewhere
+import { getSupabaseAdmin } from '../../../../lib/supabase'
+// If your helper is actually src/lib/db.ts, use:
+// import { getSupabaseAdmin } from '../../../../lib/db'
+// If tsconfig has "@/*" → "src/*", you can also use:
+// import { getSupabaseAdmin } from '@/lib/supabase'
 
 function mapBooking(r: Record<string, unknown>) {
   return {
@@ -24,7 +28,6 @@ export async function GET(req: NextRequest) {
 
     const supabase = getSupabaseAdmin()
 
-    // Try exact booking ID first, then phone
     let { data } = await supabase
       .from('bookings')
       .select('*')
