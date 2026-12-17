@@ -159,3 +159,73 @@ table.data tr:hover td { background: rgba(212, 175, 55, .04); }
 .kv .k { color: var(--muted); min-width: 96px; }
 
 .filters { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; align-items: center; }
+/* ── fixed bottom navigation ─────────────────────────────────────────── */
+.bottomnav {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 50;
+  display: flex;
+  align-items: stretch;
+  justify-content: space-around;
+  gap: 4px;
+  padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+  background: rgba(7, 19, 13, 0.96);
+  border-top: 1px solid var(--border);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.bottomnav-link {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 6px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  text-align: center;
+  line-height: 1.2;
+  transition: color .15s, border-color .15s, background .15s;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.bottomnav-link:hover,
+.bottomnav-link:focus-visible {
+  color: var(--cream);
+  outline: none;
+}
+
+.bottomnav-link.active {
+  color: var(--gold);
+  border-color: var(--border);
+  background: var(--gold-soft);
+}
+
+.bottomnav-logout {
+  color: #ffb3b3;
+}
+
+.bottomnav-logout:hover {
+  color: #ff6b6b;
+}
+
+/* Keep page content clear of the fixed bar */
+.shell {
+  padding-bottom: 88px;
+}
+
+/* Slightly smaller text on very narrow phones */
+@media (max-width: 380px) {
+  .bottomnav-link {
+    font-size: 12px;
+    padding: 9px 4px;
+  }
+}
