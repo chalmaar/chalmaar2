@@ -27,24 +27,27 @@ export default function Nav() {
   }
 
   return (
-    <header className="topnav">
-      <Link href="/bookings" className="brand">
-        [ CSN SIGNATURE EVENTS ® ]
-      </Link>
-      <nav className="navlinks">
-        {LINKS.map((l) => (
+    <nav className="bottomnav" aria-label="Primary">
+      {LINKS.map((l) => {
+        const active = pathname === l.href || pathname.startsWith(l.href + '/')
+        return (
           <Link
             key={l.href}
             href={l.href}
-            className={'navlink' + (pathname.startsWith(l.href) ? ' active' : '')}
+            className={`bottomnav-link${active ? ' active' : ''}`}
           >
             {l.label}
           </Link>
-        ))}
-      </nav>
-      <button className="btn btn-ghost btn-sm" onClick={logout}>
+        )
+      })}
+
+      <button
+        type="button"
+        onClick={logout}
+        className="bottomnav-link bottomnav-logout"
+      >
         Logout
       </button>
-    </header>
+    </nav>
   )
 }
