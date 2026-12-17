@@ -1,128 +1,107 @@
-/**
- * ════════════════════════════════════════════════════════════════════════════
- *  POST /api/scan/verify — gate check-in (ported from the Telegram photo-scan
- *  flow, now driven by the camera QR or manual lookup).
- *
- *  Body: { qr?: "<bookingId>:<hmac>", manual?: "<bookingId | phone>" }
- *
- *  Outcomes:
- *    VALID         — APPROVED, signature ok, first scan → marks checked_in
- *    ALREADY       — already checked in (returns booking + time)
- *    NOT_APPROVED  — PENDING (payment unverified) or REJECTED
- *    INVALID       — malformed QR / bad HMAC signature
- *    NOT_FOUND     — no booking matches
- * ════════════════════════════════════════════════════════════════════════════
- */
+import { NextRequest, NextResponse } from 'next/server'
+import { getSupabaseAdmin } from '../../../lib/supabase' // adjust path if your helper is elsewhere
 
-import { NextResponse } from 'next/server'
-import { isAuthed } from '@/lib/auth'
-import {
-  getBookingById,
-  getLatestBookingByPhone,
-  checkInBooking,
-  type Booking,
-  SupabaseNotConfiguredError,
-} from '@/lib/db'
-import { validateSignedQrPayload } from '@/lib/qr-signing'
-
-export const runtime = 'nodejs'
-export const dynamic = 'force-dynamic'
-
-export async function POST(req: Request) {
-  if (!(await isAuthed(req))) {
-    return NextResponse.json({ ok: false, error: 'UNAUTHORIZED' }, { status: 401 })
+function mapBooking(r: Record<string, unknown>) {
+  return {
+    id: String(r.id),
+    name: String(r.name),
+    phone: String(r.phone),
+    passTier: String(r.pass_tier),
+    quantity: Number(r.quantity),
+    status: String(r.status) as 'PENDING' | 'APPROVED' | 'REJECTED',
+    checkedIn: Boolean(r.checked_in),
+    checkedInAt: (r.checked_in_at as string | null) ?? null,
+    passIssuedAt: (r.pass_issued_at as string | null) ?? null,
   }
+}
 
-  const body = (await req.json().catch(() => null)) as
-    | { qr?: string; manual?: string }
-    | null
-  const qr = typeof body?.qr === 'string' ? body.qr.trim() : ''
-  const manual = typeof body?.manual === 'string' ? body.manual.trim() : ''
-  if (!qr && !manual) {
+export async function GET(req: NextRequest) {
+  try {
+    const q = req.nextUrl.searchParams.get('q')?.trim()
+    if (!q) {
+      return NextResponse.json({ ok: false, error: 'Missing query' }, { status: 400 })
+    }
+
+    const supabase = getSupabaseAdmin()
+
+    // Try exact booking ID first, then phone
+    let { data } = await supabase
+      .from('bookings')
+      .select('*')
+      .eq('id', q)
+      .maybeSingle()
+
+    if (!data) {
+      const res = await supabase
+        .from('bookings')
+        .select('*')
+        .eq('phone', q)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle()
+      data = res.data
+    }
+
+    if (!data) {
+      return NextResponse.json({ ok: false, error: 'Booking not found' }, { status: 404 })
+    }
+
+    return NextResponse.json({ ok: true, booking: mapBooking(data) })
+  } catch (e) {
     return NextResponse.json(
-      { ok: false, error: 'MISSING_INPUT', message: 'Provide a QR payload or a booking ID / phone.' },
-      { status: 400 }
+      { ok: false, error: e instanceof Error ? e.message : 'Server error' },
+      { status: 500 }
     )
   }
+}
 
+export async function POST(req: NextRequest) {
   try {
-    let booking: Booking | null = null
-
-    if (qr) {
-      // ─── Camera path: verify the HMAC signature first ──────────────────────
-      const validation = validateSignedQrPayload(qr)
-      if (!validation.ok) {
-        return NextResponse.json({
-          ok: true,
-          result: 'INVALID',
-          message:
-            validation.error === 'BAD_SIGNATURE'
-              ? "This QR isn't a genuine event pass (signature mismatch)."
-              : "This QR isn't a valid event pass (unexpected format).",
-        })
-      }
-      booking = await getBookingById(validation.bookingId!)
-    } else {
-      // ─── Manual path: booking ID ('csn-…') or 10-digit phone ───────────────
-      const digits = manual.replace(/\D/g, '')
-      if (/^csn-/i.test(manual)) {
-        booking = await getBookingById(manual.toLowerCase())
-      } else if (digits.length === 12 && digits.startsWith('91')) {
-        booking = await getLatestBookingByPhone(digits.slice(2))
-      } else if (digits.length === 10) {
-        booking = await getLatestBookingByPhone(digits)
-      } else {
-        booking = await getBookingById(manual.toLowerCase())
-      }
+    const body = await req.json().catch(() => ({}))
+    const bookingId = typeof body.bookingId === 'string' ? body.bookingId.trim() : ''
+    if (!bookingId) {
+      return NextResponse.json({ ok: false, error: 'Missing bookingId' }, { status: 400 })
     }
 
-    if (!booking) {
-      return NextResponse.json({
-        ok: true,
-        result: 'NOT_FOUND',
-        message: 'No booking matches this QR / ID / phone.',
-      })
+    const supabase = getSupabaseAdmin()
+    const { data: existing, error: fetchErr } = await supabase
+      .from('bookings')
+      .select('*')
+      .eq('id', bookingId)
+      .maybeSingle()
+
+    if (fetchErr || !existing) {
+      return NextResponse.json({ ok: false, error: 'Booking not found' }, { status: 404 })
     }
 
-    if (booking.status === 'REJECTED') {
-      return NextResponse.json({
-        ok: true,
-        result: 'NOT_APPROVED',
-        message: 'This booking was REJECTED — entry denied.',
-        booking,
-      })
-    }
-    if (booking.status === 'PENDING') {
-      return NextResponse.json({
-        ok: true,
-        result: 'NOT_APPROVED',
-        message: 'Payment not verified yet — this booking is still PENDING.',
-        booking,
-      })
-    }
-    if (booking.checkedIn) {
-      return NextResponse.json({
-        ok: true,
-        result: 'ALREADY',
-        message: 'This pass was already used at the gate.',
-        booking,
-      })
+    if (existing.status !== 'APPROVED') {
+      return NextResponse.json(
+        { ok: false, error: 'Booking is not APPROVED' },
+        { status: 400 }
+      )
     }
 
-    // APPROVED + first scan → check in
-    await checkInBooking(booking.id)
-    const fresh = await getBookingById(booking.id)
-    return NextResponse.json({
-      ok: true,
-      result: 'VALID',
-      message: 'Pass verified. Guest checked in.',
-      booking: fresh ?? booking,
-    })
-  } catch (err) {
-    if (err instanceof SupabaseNotConfiguredError) {
-      return NextResponse.json({ ok: false, error: 'SUPABASE_NOT_CONFIGURED' }, { status: 503 })
+    if (existing.checked_in) {
+      return NextResponse.json({ ok: true, booking: mapBooking(existing) })
     }
-    console.error('[/api/scan/verify] error:', err)
-    return NextResponse.json({ ok: false, error: 'SERVER_ERROR' }, { status: 500 })
+
+    const now = new Date().toISOString()
+    const { data: updated, error: updErr } = await supabase
+      .from('bookings')
+      .update({ checked_in: true, checked_in_at: now })
+      .eq('id', bookingId)
+      .select('*')
+      .single()
+
+    if (updErr || !updated) {
+      return NextResponse.json({ ok: false, error: 'Check-in update failed' }, { status: 500 })
+    }
+
+    return NextResponse.json({ ok: true, booking: mapBooking(updated) })
+  } catch (e) {
+    return NextResponse.json(
+      { ok: false, error: e instanceof Error ? e.message : 'Server error' },
+      { status: 500 }
+    )
   }
 }
