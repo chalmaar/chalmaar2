@@ -1,9 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSupabaseAdmin } from '../../../../lib/supabase'
-// If your helper is actually src/lib/db.ts, use:
-// import { getSupabaseAdmin } from '../../../../lib/db'
-// If tsconfig has "@/*" → "src/*", you can also use:
-// import { getSupabaseAdmin } from '@/lib/supabase'
+import { createClient } from '@supabase/supabase-js'
+
+function getSupabase() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY
+  if (!url || !key) {
+    throw new Error('Supabase env vars missing')
+  }
+  return createClient(url, key, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  })
+}
 
 function mapBooking(r: Record<string, unknown>) {
   return {
@@ -26,14 +33,16 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ ok: false, error: 'Missing query' }, { status: 400 })
     }
 
-    const supabase = getSupabaseAdmin()
+    const supabase = getSupabase()
 
+    // Try exact booking ID first
     let { data } = await supabase
       .from('bookings')
       .select('*')
       .eq('id', q)
       .maybeSingle()
 
+    // Then try phone
     if (!data) {
       const res = await supabase
         .from('bookings')
@@ -66,7 +75,8 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: false, error: 'Missing bookingId' }, { status: 400 })
     }
 
-    const supabase = getSupabaseAdmin()
+    const supabase = getSupabase()
+
     const { data: existing, error: fetchErr } = await supabase
       .from('bookings')
       .select('*')
